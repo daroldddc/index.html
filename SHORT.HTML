@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Short maker</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef1f6;--card:#fff;--ink:#172033;--line:#c5ccda;--go:#2846d8}
+@media(prefers-color-scheme:dark){:root{--bg:#121826;--card:#1c2436;--ink:#e8ecf5;--line:#38435c;--go:#5a75f0}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:560px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+h1{margin:0 0 4px;font-size:28px}h2{font-size:18px;margin:24px 0 8px}
+textarea,input,select,button{font:inherit;color:inherit;max-width:100%}
+textarea,input[type=number],select{width:100%;padding:10px;background:var(--card);border:1px solid var(--line);border-radius:8px}
+button{min-height:48px;padding:10px 16px;border:0;border-radius:8px;background:var(--go);color:#fff;margin:6px 6px 0 0}
+button:disabled{opacity:.4}
+.scene{background:var(--card);border-left:6px solid var(--go);padding:12px;margin-top:10px}
+.scene img{width:54px;height:96px;object-fit:cover;margin:4px 4px 0 0}
+canvas,video{display:block;width:min(100%,300px);aspect-ratio:9/16;margin:10px auto;background:#000}
+progress{width:100%;height:16px}
+#status{white-space:pre-wrap;min-height:3em}
+</style>
+</head>
+<body>
+<h1>Short maker</h1>
+<p>Vertical video, 30 FPS, made on your phone.</p>
+
+<h2>Script</h2>
+<textarea id="script" rows="6" placeholder="Paste your script. Leave a blank line between scenes."></textarea>
+<button id="make">Create scenes</button>
+<div id="scenes"></div>
+
+<h2>Narration</h2>
+<input type="file" id="audio" accept="audio/*">
+<button id="fit" disabled>Fit scene times to narration</button>
+
+<h2>Preview</h2>
+<canvas id="cv" width="1080" height="1920"></canvas>
+<input type="range" id="seek" min="0" max="0" step="0.033" value="0" style="width:100%" aria-label="Position">
+<button id="play">Play</button><button id="stop">Stop</button>
+
+<h2>Export</h2>
+<label>Size
+<select id="size"><option value="1080">1080×1920</option><option value="720">720×1280 (if 1080 fails)</option></select></label>
+<button id="test">Export 5-second test</button>
+<button id="full">Export full video</button>
+<button id="cancel" disabled>Cancel</button>
+<progress id="bar" max="1" value="0"></progress>
+<div id="status" role="status">Keep this screen open while exporting.</div>
+<div id="result"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('cv'),FPS=30,RATE=48000,MAX=180;
+let scenes=[],narration=null,actx=null,source=null,raf=0,busy=false,cancelled=false,url='';
+const say=t=>$('status').textContent=t;
+const total=()=>scenes.reduce((s,x)=>s+x.dur,0);
+const audioContext=()=>actx||(actx=new AudioContext());
+
+$('make').onclick=()=>{
+  const parts=$('script').value.split(/\n\s*\n/).map(s=>s.trim()).filter(Boolean);
+  if(!parts.length)return say('Paste a script first.');
+  stop();
+  scenes=parts.map((text,i)=>({text,dur:scenes[i]?.dur||4,images:scenes[i]?.images||[]}));
+  list();
+};
+
+function list(){
+  $('scenes').textContent='';
+  scenes.forEach((s,i)=>{
+    const d=document.createElement('div');d.className='scene';
+    d.innerHTML=`<b>Scene ${i+1}</b><p></p><label>Seconds<input type="number" min="0.5" max="60" step="0.1" value="${s.dur.toFixed(1)}"></label><label>Images<input type="file" accept="image/*" multiple></label><div></div>`;
+    d.querySelector('p').textContent=s.text;
+    const [num,file]=d.querySelectorAll('input'),thumbs=d.querySelector('div');
+    const show=()=>{thumbs.textContent='';s.images.forEach(im=>{const t=new Image();t.src=im.thumb;t.alt='';thumbs.append(t)})};
+    num.onchange=()=>{stop();s.dur=Math.min(60,Math.max(.5,+num.value||4));num.value=s.dur.toFixed(1);refresh()};
+    file.onchange=async()=>{
+      stop();const out=[];
+      for(const f of file.files){
+        try{out.push(await loadImage(f))}catch(e){say('Could not read '+f.name+'. Use JPG, PNG or WebP.')}
+      }
+      if(out.length){s.images=out;show();refresh()}
+    };
+    show();$('scenes').append(d);
+  });
+  refresh();
+}
+
+// Downscale on load so many large photos don't exhaust phone memory.
+async function loadImage(f){
+  const bmp=await createImageBitmap(f,{imageOrientation:'from-image'});
+  const k=Math.min(1,2200/Math.max(bmp.width,bmp.height));
+  const c=document.createElement('canvas');
+  c.width=Math.round(bmp.width*k);c.height=Math.round(bmp.height*k);
+  c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);bmp.close();
+  const t=document.createElement('canvas');t.width=108;t.height=192;
+  cover(t.getContext('2d'),c,108,192,1);
+  return {canvas:c,thumb:t.toDataURL('image/jpeg',.7)};
+}
+
+function cover(g,img,w,h,zoom){
+  const k=Math.max(w/img.width,h/img.height)*zoom;
+  g.drawImage(img,(w-img.width*k)/2,(h-img.height*k)/2,img.width*k,img.height*k);
+}
+
+function draw(g,t){
+  const w=g.canvas.width,h=g.canvas.height;
+  g.fillStyle='#000';g.fillRect(0,0,w,h);
+  let start=0;
+  for(const s of scenes){
+    if(t<start+s.dur||s===scenes.at(-1)){
+      if(!s.images.length)return;
+      const slot=s.dur/s.images.length;
+      const i=Math.max(0,Math.min(s.images.length-1,Math.floor((t-start)/slot)));
+      const p=Math.min(1,Math.max(0,(t-start-i*slot)/slot));
+      cover(g,s.images[i].canvas,w,h,1+.08*p);
+      return;
+    }
+    start+=s.dur;
+  }
+}
+
+function refresh(){
+  $('seek').max=total();
+  draw(cv.getContext('2d'),+$('seek').value);
+  $('fit').disabled=!(narration&&scenes.length);
+  if(scenes.length)say(`Total length: ${total().toFixed(1)} s`+(narration?`, narration: ${narration.duration.toFixed(1)} s`:''));
+}
+$('seek').oninput=()=>{stop();draw(cv.getContext('2d'),+$('seek').value)};
+
+$('audio').onchange=async e=>{
+  stop();narration=null;const f=e.target.files[0];
+  if(!f)return refresh();
+  try{narration=await audioContext().decodeAudioData(await f.arrayBuffer());refresh();if(!scenes.length)say('Narration loaded.')}
+  catch(err){refresh();say('This audio could not be decoded. Try MP3, M4A or WAV.')}
+};
+
+// Splits narration time between scenes in proportion to their word counts.
+$('fit').onclick=()=>{
+  stop();
+  const n=scenes.map(s=>s.text.split(/\s+/).length),sum=n.reduce((a,b)=>a+b);
+  scenes.forEach((s,i)=>s.dur=Math.max(.5,narration.duration*n[i]/sum));
+  list();
+};
+
+function problem(){
+  if(!scenes.length)return 'Create scenes first.';
+  const i=scenes.findIndex(s=>!s.images.length);
+  if(i>=0)return `Add at least one image to scene ${i+1}.`;
+  if(total()>MAX)return 'Keep the video to 180 seconds or less.';
+}
+
+function stop(){
+  cancelAnimationFrame(raf);
+  if(source){try{source.stop()}catch(e){}source=null}
+}
+$('stop').onclick=stop;
+$('play').onclick=async()=>{
+  if(busy)return;
+  const bad=problem();if(bad)return say(bad);
+  stop();const a=audioContext();await a.resume();
+  let from=+$('seek').value;if(from>=total()-.05)from=0;
+  if(narration&&from<narration.duration){
+    source=a.createBufferSource();source.buffer=narration;source.connect(a.destination);source.start(0,from);
+  }
+  const t0=a.currentTime-from;
+  (function tick(){
+    const t=Math.min(total(),a.currentTime-t0);
+    $('seek').value=t;draw(cv.getContext('2d'),t);
+    if(t<total())raf=requestAnimationFrame(tick);else stop();
+  })();
+};
+
+async function pick(Encoder,configs){
+  for(const c of configs){
+    try{if((await Encoder.isConfigSupported(c)).supported)return c}catch(e){}
+  }
+}
+
+async function mixAudio(seconds){
+  const off=new OfflineAudioContext(2,Math.ceil(seconds*RATE),RATE);
+  const s=off.createBufferSource();s.buffer=narration;s.connect(off.destination);s.start();
+  return off.startRendering();
+}
+
+async function exportVideo(limit){
+  const bad=problem();if(bad)return say(bad);
+  if(!window.Mp4Muxer)return say('The MP4 library did not load. Connect to the internet and reload.');
+  if(!window.VideoEncoder||(narration&&!window.AudioEncoder))return say('This browser cannot encode MP4. Open the page in up-to-date Chrome over https.');
+  stop();busy=true;cancelled=false;lock(true);$('bar').value=0;$('result').textContent='';
+  let ve,ae,wake;
+  try{
+    const seconds=Math.min(limit,total()),frames=Math.ceil(seconds*FPS);
+    const w=+$('size').value,h=w*16/9;
+    const vc=await pick(VideoEncoder,['avc1.640028','avc1.4d0028','avc1.42002a'].map(codec=>({codec,width:w,height:h,framerate:FPS,bitrate:w>720?8e6:5e6,avc:{format:'avc'}})));
+    if(!vc)throw Error(`This phone can't encode H.264 at ${w}×${h}. Try the other size.`);
+    let ac;
+    if(narration){
+      ac=await pick(AudioEncoder,[{codec:'mp4a.40.2',sampleRate:RATE,numberOfChannels:2,bitrate:128000}]);
+      if(!ac)throw Error('This browser cannot encode AAC audio, so no MP4 was made.');
+    }
+    try{wake=await navigator.wakeLock?.request('screen')}catch(e){}
+    const muxer=new Mp4Muxer.Muxer({target:new Mp4Muxer.ArrayBufferTarget(),video:{codec:'avc',width:w,height:h,frameRate:FPS},...(ac&&{audio:{codec:'aac',sampleRate:RATE,numberOfChannels:2}}),fastStart:'in-memory',firstTimestampBehavior:'offset'});
+    let failure;
+    const fail=e=>failure=e;
+    const check=()=>{if(cancelled)throw Error('Export cancelled.');if(failure)throw failure};
+    const drain=async enc=>{while(enc.encodeQueueSize>4){check();await new Promise(r=>setTimeout(r,5))}};
+
+    if(ac){
+      say('Encoding audio…');
+      const pcm=await mixAudio(seconds);
+      ae=new AudioEncoder({output:(c,m)=>muxer.addAudioChunk(c,m),error:fail});
+      ae.configure(ac);
+      for(let off=0;off<pcm.length;off+=4096){
+        check();
+        const n=Math.min(4096,pcm.length-off),data=new Float32Array(n*2);
+        data.set(pcm.getChannelData(0).subarray(off,off+n),0);
+        data.set(pcm.getChannelData(1).subarray(off,off+n),n);
+        const ad=new AudioData({format:'f32-planar',sampleRate:RATE,numberOfFrames:n,numberOfChannels:2,timestamp:Math.round(off/RATE*1e6),data});
+        ae.encode(ad);ad.close();
+        await drain(ae);
+      }
+      await ae.flush();check();
+    }
+
+    const out=document.createElement('canvas');out.width=w;out.height=h;
+    const g=out.getContext('2d',{alpha:false});
+    ve=new VideoEncoder({output:(c,m)=>muxer.addVideoChunk(c,m),error:fail});
+    ve.configure(vc);
+    for(let i=0;i<frames;i++){
+      check();draw(g,i/FPS);
+      const vf=new VideoFrame(out,{timestamp:Math.round(i*1e6/FPS),duration:Math.round(1e6/FPS)});
+      ve.encode(vf,{keyFrame:i%60===0});vf.close();
+      await drain(ve);
+      if(i%15===0){$('bar').value=i/frames;say(`Rendering frame ${i} of ${frames}`);await new Promise(r=>setTimeout(r))}
+    }
+    await ve.flush();check();muxer.finalize();
+
+    const blob=new Blob([muxer.target.buffer],{type:'video/mp4'});
+    if(url)URL.revokeObjectURL(url);
+    url=URL.createObjectURL(blob);
+    const v=document.createElement('video');v.src=url;v.controls=true;v.playsInline=true;
+    const a=document.createElement('a');a.href=url;a.download=limit<MAX?'short-test.mp4':'short.mp4';
+    a.textContent=`Download MP4 (${(blob.size/1048576).toFixed(1)} MB)`;a.style.color='inherit';
+    $('result').append(v,a);
+    $('bar').value=1;say('Export finished. Play it below, then download.');
+  }catch(e){say(e.message||String(e))}
+  finally{
+    for(const enc of [ve,ae])if(enc&&enc.state!=='closed')enc.close();
+    wake?.release();busy=false;lock(false);
+  }
+}
+function lock(on){
+  document.querySelectorAll('button,input,textarea,select').forEach(e=>e.disabled=on);
+  $('cancel').disabled=!on;
+  if(!on)$('fit').disabled=!(narration&&scenes.length);
+}
+$('test').onclick=()=>exportVideo(5);
+$('full').onclick=()=>exportVideo(MAX);
+$('cancel').onclick=()=>cancelled=true;
+</script>
+</body>
+</html>
